@@ -71,3 +71,48 @@ def test_an_address_this_computer_has_itself_is_never_tried(sandbox, monkeypatch
     monkeypatch.setenv("OMABACKUPS_TEST_LOCAL", "10.0.2.15,172.17.0.1")
     server = {"address": "192.0.2.10", "home": ["10.0.2.15", "172.17.0.1", "192.0.2.10"]}
     assert [a for a, _ in network.candidates(server)] == ["192.0.2.10"]
+
+
+# --- D69: all at once --------------------------------------------------------------
+
+def slow(answering: set, delays: dict):
+    import time
+
+    def answers(address, wait):
+        time.sleep(delays.get(address, 0))
+        return address in answering
+    return answers
+
+
+def test_away_it_doesnt_wait_for_each_home_address_in_turn(sandbox, monkeypatch):
+    import time
+    homes = ["192.0.2.50", "172.17.0.1", "172.18.0.1", "172.19.0.1", "fd00::5"]
+    server = {"address": "192.0.2.50", "home": homes, "away": ["100.101.102.104"]}
+    monkeypatch.setattr(network, "answers", slow({"100.101.102.104"}, {h: 0.4 for h in homes}))
+    start = time.monotonic()
+    assert network.route(server) == ("100.101.102.104", True)
+    assert time.monotonic() - start < 1.0                  # in turn it was 5 x 0.4 s
+
+
+def test_a_home_address_still_wins_over_tailscale(sandbox, monkeypatch):
+    server = {"address": "192.0.2.50", "home": ["192.0.2.50"], "away": ["100.101.102.104"]}
+    monkeypatch.setattr(network, "answers", slow({"192.0.2.50", "100.101.102.104"}, {"192.0.2.50": 0.3}))
+    assert network.route(server) == ("192.0.2.50", False)  # slower than Tailscale, but home
+
+
+def test_nothing_answers_says_what_it_tried(sandbox, monkeypatch):
+    server = {"address": "192.0.2.50", "home": ["192.0.2.50"], "away": ["100.101.102.104"]}
+    monkeypatch.setattr(network, "answers", slow(set(), {}))
+    with pytest.raises(OmaError) as caught:
+        network.route(server)
+    assert caught.value.code == "unreachable" and "100.101.102.104" in caught.value.details
+
+
+def test_a_hanging_name_lookup_doesnt_hold_tailscale_up(sandbox, monkeypatch):
+    import time
+    monkeypatch.setattr(network, "HOME_WAIT", 0.2)
+    server = {"address": "server", "home": [], "away": ["100.101.102.104"]}     # "server", "server.local"
+    monkeypatch.setattr(network, "answers", slow({"100.101.102.104"}, {"server": 5, "server.local": 5}))
+    start = time.monotonic()
+    assert network.route(server) == ("100.101.102.104", True)
+    assert time.monotonic() - start < 2.0                  # its wait and a moment, not the 5 s lookup

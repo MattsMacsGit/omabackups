@@ -3,11 +3,14 @@
 What was typed at setup can be an address, the server's name, name.local or
 its Tailscale name. Every time the server is reached it says where it is
 (the gatekeeper's `addresses`), and those are remembered (1.x: a new address
-from the router never sends backups down the tunnel). The order tried:
+from the router never sends backups down the tunnel). The candidates:
 
   1. its home addresses (learnt), and what was typed if it isn't Tailscale
   2. name.local (mDNS), if a bare name was typed
   3. its Tailscale name and addresses: away
+
+All are tried at once (D69): a home one that answers wins, Tailscale only
+when none of them did (in turn, 3 s each, it took ~27 s away from home).
 
 Only a Tailscale route counts as away (the size limit, D17). The server's
 host key is checked the same way at every address (ssh.py's HostKeyAlias).
@@ -17,7 +20,10 @@ The Rescue USB carries the same list and tries the same order (no limit).
 import ipaddress
 import json
 import os
+import queue
 import socket
+import threading
+import time
 
 from omabackups.core import log, paths
 from omabackups.core.errors import OmaError
@@ -101,11 +107,11 @@ def candidates(server: dict) -> list[tuple[str, bool]]:
 def route(server: dict) -> tuple[str, bool]:
     """(the address to use, away?)."""
     tried = candidates(server)
-    for address, away in tried:
-        if answers(address, AWAY_WAIT if away else HOME_WAIT):
-            if away:
-                log.get("network").info("away from home: using %s", address)
-            return address, away
+    found = first_to_answer(tried)
+    if found:
+        if found[1]:
+            log.get("network").info("away from home: using %s", found[0])
+        return found
     raise OmaError("Your backup can't be reached.",
                    "Check the network (and Tailscale, if you're away from home). The next "
                    "backup tries again by itself.",
@@ -132,6 +138,33 @@ def learn_addresses(gate, server: dict) -> None:
 
 
 learn_away_addresses = learn_addresses      # the name before D48
+
+
+def first_to_answer(tried: list[tuple[str, bool]]) -> tuple[str, bool] | None:
+    """All at once (D69): the first home address to answer; else, once no
+    home one can any more, the first answering away one in order."""
+    results: queue.Queue = queue.Queue()
+    for n, (address, away) in enumerate(tried):
+        threading.Thread(target=lambda n=n, a=address, w=AWAY_WAIT if away else HOME_WAIT:
+                         results.put((n, answers(a, w))), daemon=True).start()
+    homes = {n for n, (_, away) in enumerate(tried) if not away}
+    start = time.monotonic()
+    answered, deadline = [], start + AWAY_WAIT + 2      # a name lookup can hang past its wait
+    for _ in tried:
+        # Once Tailscale answered, a home address gets its wait and a moment more, not longer.
+        until = min(deadline, start + HOME_WAIT + 1) if answered else deadline
+        try:
+            n, ok = results.get(timeout=max(0.0, until - time.monotonic()))
+        except queue.Empty:          # nothing more in time: Tailscale if it answered, else nothing
+            break
+        homes.discard(n)
+        if ok and not tried[n][1]:
+            return tried[n]
+        if ok:
+            answered.append(n)
+        if answered and not homes:
+            return tried[min(answered)]
+    return tried[min(answered)] if answered else None
 
 
 def split(found: dict) -> tuple[list[str], list[str]]:
