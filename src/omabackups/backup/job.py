@@ -40,6 +40,9 @@ class Job:
     rescue_settled: str = ""      # the rescue's point, let go once everything came back
     dry_run: bool = False         # check only: nothing on the server or here is changed
     folder_sizes: dict = field(default_factory=dict)    # a plain folder part's size to send
+    anyway: bool = False          # the answer "Back up now" to the away question (D68)
+    part_needed: dict = field(default_factory=dict)     # each part's share of `needed`
+    part_left_out: dict = field(default_factory=dict)   # each part's nested subvolumes left out
 
     @property
     def bid(self) -> str:
