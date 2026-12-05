@@ -1,6 +1,6 @@
 """OmaBackups: backups, rescue and migration for Omarchy."""
 
-__version__ = "2.0.8"
+__version__ = "2.0.9"
 
 # The version of the JSON that `omabackups ... --json` prints (BUILD 5.10).
 # Raise it whenever a field changes meaning or goes away.

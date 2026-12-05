@@ -75,7 +75,16 @@ def ask(gate, bid: str, line: str, part: str, dirs: list, files: list) -> dict:
     if not dirs and not files:
         return {"dirs": 0, "files": 0, "bytes": 0}
     import json
-    answer = gate.call("reuse", bid, line, part, data=json.dumps({"dirs": dirs, "files": files}).encode())
+
+    from omabackups.backup import batches
+    answer = {"dirs": 0, "files": 0, "bytes": 0}
+    # In parts the server always accepts: folders first, then files (6 Dec 2026: ~27 MB in one).
+    asks = [{"dirs": some, "files": []} for some in batches.parts(dirs)] + \
+           [{"dirs": [], "files": some} for some in batches.parts(files)]
+    for asked in asks:
+        got = gate.call("reuse", bid, line, part, data=json.dumps(asked).encode())
+        for key in answer:
+            answer[key] += got.get(key, 0)
     log.get("reuse").info("%s: reused %s folders, %s files (%s bytes not sent)",
                           part, answer["dirs"], answer["files"], answer["bytes"])
     return answer

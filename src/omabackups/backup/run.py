@@ -55,6 +55,7 @@ from omabackups.root import keys
 from omabackups.where import location, network
 
 RECORD = "backup.json"
+POINT_NOTES = 6 << 20   # a restore point's notes, under the server's 8 MB
 
 
 def record_file() -> Path:
@@ -289,6 +290,8 @@ def make_point(job: Job) -> str:
     # What changed, so the Pi only measures those folders again (None: all of the part).
     files["dirty"] = {part.name: changes.changed_folders(plan) if isinstance(plan, changes.Plan) else None
                       for part, _skip, _new, plan in job.work}
+    if len(json.dumps(files).encode()) > POINT_NOTES:     # the server reads 8 MB of it at most
+        files["dirty"] = {name: None for name in files["dirty"]}   # the Pi measures the parts whole
     job.gate.call("snapshot", job.bid, job.line, name,
                   data=json.dumps(files if job.gate_version >= 9 else point).encode())
     if changes_now is not None:

@@ -21,7 +21,7 @@ import threading
 import time
 from pathlib import Path
 
-from omabackups.backup import todo
+from omabackups.backup import batches, todo
 from omabackups.backup.changes import Plan
 from omabackups.backup.meter import Meter
 from omabackups.backup.skips import Skips
@@ -36,7 +36,6 @@ _RANGE = struct.Struct(">QQ")
 _PROGRESS = re.compile(rb"([\d,]+)B?\s+\d+%\s+[\d.,]+[kKMGT]?B/s")
 LIVE = ["--info=progress2"]
 REPORT_EVERY = 2
-OPS_AT_ONCE = 20000
 
 
 STATS = {"files_checked": "Number of files", "files_sent": "Number of regular files transferred",
@@ -149,10 +148,10 @@ class Sender:
         return items, deletes, total_size(out)
 
     def remove(self, part: str, ops: list) -> None:
-        """Deletes (and renames) on the server before a copy, in batches."""
-        for at in range(0, len(ops), OPS_AT_ONCE):
-            self.gate.call("apply", self.backup, self.line, part,
-                           data=json.dumps(ops[at:at + OPS_AT_ONCE]).encode())
+        """Deletes (and renames) on the server, in order, in parts it always
+        accepts (backup/batches.py)."""
+        for some in batches.parts(ops):
+            self.gate.call("apply", self.backup, self.line, part, data=json.dumps(some).encode())
 
     def copy(self, part: str, source: str, items: list[tuple[str, int]], already: int = 0) -> None:
         """Exactly the to-do list, each item ticked off in todo's log as it goes."""
@@ -189,7 +188,7 @@ class Sender:
         meter = Meter(total)
         self.report(meter.snapshot())
         if plan.ops:
-            self.gate.call("apply", self.backup, self.line, part, data=json.dumps(plan.ops).encode())
+            self.remove(part, plan.ops)      # in parts: one big update's list was over the limit
         for path, spans in plan.ranges.items():
             self._ranges(part, snapshot, path, spans, meter)
         if plan.files:
