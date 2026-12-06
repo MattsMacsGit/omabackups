@@ -3,9 +3,10 @@ read-only snapshot, then the everyday mix if the last backup finished and
 the skip list hasn't changed, else a full check; the size. Back up now
 after the away question carries on from that check instead (D68)."""
 
+import time
 from contextlib import ExitStack
 
-from omabackups.backup import check, full, reuse, skips, waiting
+from omabackups.backup import check, deletes, full, reuse, skips, todo, waiting
 from omabackups.backup.changes import plan as change_plan
 from omabackups.backup.job import Job
 from omabackups.backup.source import Snapshots, parts
@@ -21,8 +22,9 @@ def check_parts(job: Job, source, stack: ExitStack) -> None:
         job.sender.report = lambda fields, name=part.name: job.progress("check", name, **fields)
         skip = skips.for_part(part.name)
         job.fingerprints[part.name] = skip.fingerprint()
-        needed, left_out = job.needed, len(job.left_out)
+        needed, left_out, started = job.needed, len(job.left_out), time.monotonic()
         check_part(job, part, skip, source, stack, kept)
+        job.logger.info("time: checking %s took %.0f s", part.name, time.monotonic() - started)
         job.part_needed[part.name] = job.needed - needed
         job.part_left_out[part.name] = job.left_out[left_out:]
 
@@ -43,8 +45,15 @@ def check_part(job: Job, part, skip, source, stack: ExitStack, kept: dict | None
         job.folder_sizes[part.name] = size
         return
     new = fresh_snapshot(job, part, skip, snaps)
-    plan = (everyday_plan(job, part, skip, snaps, new) if everyday(job, part.name, snaps)
-            else full_plan(job, part, skip, snaps, new))
+    if everyday(job, part.name, snaps):
+        plan = everyday_plan(job, part, skip, snaps, new)
+    elif carries_on(job, part.name, snaps):
+        job.logger.info("%s: the last backup didn't finish: carrying on from what changed since "
+                        "the last one that did", part.name)
+        plan = everyday_plan(job, part, skip, snaps, new)
+        plan.ops += deletes.strays(part.name, str(new), plan.ops)     # what it sent, now gone
+    else:
+        plan = full_plan(job, part, skip, snaps, new)
     job.work.append((part, skip, new, plan))
 
 
@@ -70,10 +79,27 @@ def everyday(job: Job, name: str, snaps) -> bool:
                 and job.record.get("skips", {}).get(name) == job.fingerprints[name])
 
 
+def carries_on(job: Job, name: str, snaps) -> bool:
+    """D71: the last backup didn't finish (cut off, stopped, out of reach).
+    The laptop still has the snapshot of the last one that did, so it works
+    out what changed since then by itself, as every day, and sends that:
+    what already got there is skipped on the way. Never a whole check over
+    the network for it. A first backup's own to-do list carries on (D49)."""
+    since = job.since.get(name, "")
+    if (job.resend or not since or not snaps.exists(since)
+            or job.record.get("skips", {}).get(name) != job.fingerprints[name]):
+        return False
+    loaded = todo.load(name)
+    return not (loaded and todo.fits(loaded[0], job.bid, job.line, job.fingerprints[name])
+                and snaps.exists(loaded[0].get("snapshot", "")))
+
+
 def everyday_plan(job: Job, part, skip, snaps, new):
     plan = change_plan(snaps.dump(job.since.get(part.name, ""), new), new.name, str(new), skip)
     job.needed += check.size_of(plan, str(new))
-    if job.reusing and not job.dry_run:   # never send the same data twice (D25)
+    # Never send the same data twice (D25), where it can help (D71): the home folder, after a
+    # restore, Migrate or an un-skipped folder. An update's system files never match an old point.
+    if job.reusing and not job.dry_run and part.name == "home":
         job.needed -= reuse.ask(job.gate, job.bid, job.line, part.name, [],
                                 reuse.fresh_files(plan, str(new), _renamed_home(job.server, part.name)))["bytes"]
     return plan

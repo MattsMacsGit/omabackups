@@ -32,6 +32,7 @@ from omabackups.backup import (
     changes,
     check,
     damaged,
+    deletes,
     dryrun,
     full,
     handed,
@@ -149,14 +150,14 @@ def backup(progress=lambda step, part="", **more: None, source=None, anyway: boo
             check.away_limit(job.away, anyway, job.needed if job.known else None,
                              job.settings["away.limit_mb"])
         waiting.clear()          # past the question: a kept check is spent (D68)
-        clear(job)
+        timed(job, "clearing", clear, job)
         room(job)
         send(job)
         damaged.resend(job)
-        name = make_point(job)
+        name = timed(job, "the restore point", make_point, job)
         after.keep_forced_point(job)
         after.settle_rescue_keep(job)
-        tidy(job, name, manual)
+        timed(job, "tidying", tidy, job, name, manual)
     except check.AwayWait:
         waiting.save(job)        # D68: Back up now carries on from this check
         raise
@@ -172,6 +173,15 @@ def backup(progress=lambda step, part="", **more: None, source=None, anyway: boo
             job.logger.warning("lock after backup: %s", exc.details)
     job.logger.info("backup %s done (%s): %s", name, "away" if job.away else "home", job.how)
     return {"point": name, "how": job.how, "away": job.away}
+
+
+def timed(job: Job, what: str, step, *args):
+    """Every step's time in the log (D71): each backup says where its time went."""
+    started = time.monotonic()
+    try:
+        return step(*args)
+    finally:
+        job.logger.info("time: %s took %.0f s", what, time.monotonic() - started)
 
 
 # --- 1. open ------------------------------------------------------------------
@@ -232,10 +242,24 @@ def clear(job: Job) -> None:
     room is checked and before anything is copied (a full space failed on
     7 MB of system files while home's skipped folders waited)."""
     for part, _skip, _new, plan in job.work:
+        if isinstance(plan, changes.Plan):          # D71: noted before anything changes there
+            deletes.note_inflight(part.name, plan)
+    for part, _skip, _new, plan in job.work:
         if isinstance(plan, full.FullList) and plan.ops:
             not_finished(job)
             job.progress("clear", part.name)
             job.sender.remove(part.name, plan.ops)
+            plan.ops = []
+        elif isinstance(plan, changes.Plan) and plan.ops:
+            # D71: a deleted folder goes whole; moves and deletes that touch what's sent go
+            # first; the rest run on the server while the files go (6 Dec 2026: 272,129
+            # deletes one by one held the copying up for minutes).
+            plan.ops = deletes.compress(plan.ops)
+            first, job.alongside[part.name] = deletes.split(plan)
+            if first:
+                not_finished(job)
+                job.progress("clear", part.name)
+                job.sender.remove(part.name, first)
             plan.ops = []
 
 
@@ -248,11 +272,19 @@ def room(job: Job) -> None:
 
 def send(job: Job) -> None:
     not_finished(job)
+    alongside = deletes.Alongside(job.sender, job.alongside)     # D71: while the files go
     for number, (part, skip, new, plan) in enumerate(job.work, 1):
         job.progress("send", part.name, part_no=number, parts=len(job.work))
         job.sender.report = lambda fields, name=part.name, n=number: job.progress(
             "send", name, part_no=n, parts=len(job.work), **fields)
+        started = time.monotonic()
         job.how[part.name] = send_part(job, part, skip, new, plan)
+        job.logger.info("time: sending %s took %.0f s", part.name, time.monotonic() - started)
+    started = time.monotonic()
+    alongside.wait()                                               # the point waits for them
+    if job.alongside:
+        job.logger.info("time: the deletes alongside: %d, waited %.0f s after the copying",
+                        sum(len(v) for v in job.alongside.values()), time.monotonic() - started)
 
 
 def send_part(job: Job, part, skip, new, plan) -> str:

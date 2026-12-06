@@ -98,7 +98,8 @@ def test_a_cut_off_backup_is_finished_by_the_next(world, monkeypatch):
     monkeypatch.setattr(run.Sender, "everyday", real)
     monkeypatch.setattr(run, "point_name", lambda line, latest: f"{line}-2099-01-01-0000")
     again = run.backup(source=src)
-    assert again["how"]["home"] == "full, checked once"     # an everyday cut off: checked once
+    # D71: an everyday backup cut off carries on from the laptop's own difference, no whole check
+    assert again["how"]["home"].startswith("changes")
     same(latest(box), src)
     assert run.load_record()["finished"] is True
 
