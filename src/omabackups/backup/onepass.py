@@ -10,15 +10,20 @@ was cut off simply carries on at the next one. (6 Dec 2026: lists of
 whole laptop with the server took about 2 minutes when measured.)
 """
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 
 BIG = 50_000            # changed files, deletes and moves in one part
+UNFINISHED = "the last backup didn't finish"
 
 
 @dataclass
 class OnePass:
-    total: int = 0          # about how much it sends (0: not known)
+    total: int = 0          # about how much it sends (0: not known yet)
     why: str = ""           # for the log and "how" it went
+    # Worked out while the pass already sends (a backup that didn't finish):
+    # the bar gets its total a minute in, and nothing waits for it.
+    estimate: Callable | None = field(default=None, repr=False, compare=False)
 
 
 def big(plan) -> bool:

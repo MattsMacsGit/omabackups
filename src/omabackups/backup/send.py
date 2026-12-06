@@ -170,13 +170,21 @@ class Sender:
         meter.update(sent=meter.total)
         self.report({**meter.snapshot(), "percent": 100})
 
-    def onepass(self, part: str, source: str, skips: Skips, total: int = 0) -> None:
+    def onepass(self, part: str, source: str, skips: Skips, total: int = 0, estimate=None) -> None:
         """Anything but a small change (D71): the part in one regular rsync
         pass from its snapshot, deletes included, with the bar. Every item it
         sends or deletes goes in its log, so the stuck stop sees deleting and
-        checking as movement too."""
+        checking as movement too. `estimate`: the total, worked out while
+        this already sends (the bar shows "so far" until then)."""
         meter = Meter(total)
         self.report(meter.snapshot())
+        if estimate and not total:
+            def work_out():
+                try:
+                    meter.total = max(meter.total, int(estimate()))
+                except Exception as exc:  # noqa: BLE001  (the bar just stays "so far")
+                    log.get("send").warning("%s: no total for the bar: %s", part, exc)
+            threading.Thread(target=work_out, daemon=True).start()
         todo.folder(part).mkdir(parents=True, exist_ok=True)
         log_file = todo.folder(part) / "pass.log"
         log_file.unlink(missing_ok=True)

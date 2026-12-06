@@ -279,7 +279,7 @@ def send_part(job: Job, part, skip, new, plan) -> str:
         sender.copy(part.name, str(new), plan.items, plan.already)
         return "full, carried on" if plan.resumed else "full, checked once"
     if isinstance(plan, onepass.OnePass):          # D71: anything but a small change
-        sender.onepass(part.name, str(new), skip, plan.total)
+        sender.onepass(part.name, str(new), skip, plan.total, plan.estimate)
         return f"one rsync pass ({plan.why})"
     if plan is not None:
         sender.everyday(part.name, str(new), plan, check.size_of(plan, str(new)))

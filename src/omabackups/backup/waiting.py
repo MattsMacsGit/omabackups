@@ -39,7 +39,7 @@ def save(job) -> None:
         elif isinstance(plan, FullList):
             entry.update(kind="full", snapshot=new.name, ops=plan.ops, already=plan.already)
         elif isinstance(plan, OnePass):
-            entry.update(kind="onepass", snapshot=new.name, onepass=asdict(plan))
+            entry.update(kind="onepass", snapshot=new.name, onepass={"total": plan.total, "why": plan.why})
         else:
             entry.update(kind="unknown", snapshot=new.name)
         kept[part.name] = entry

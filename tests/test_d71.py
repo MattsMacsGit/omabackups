@@ -115,3 +115,22 @@ def test_the_pass_counts_what_it_deletes_as_movement(world, monkeypatch, named):
     run.backup(source=src)
     extra, ticks = seen["system"]
     assert "--delete" in extra and ticks is not None and any(e.startswith("--log-file=") for e in extra)
+
+
+def test_the_bar_gets_its_total_while_the_pass_already_sends(monkeypatch, tmp_path):
+    """A backup that didn't finish: sending starts at once; the total comes a minute in."""
+    import time
+
+    from omabackups.backup import send as sending
+    reports = []
+    sender = Sender.__new__(Sender)
+    sender.report = lambda fields: reports.append(dict(fields))
+    monkeypatch.setattr(sending.todo, "folder", lambda part: tmp_path / part)
+
+    def rsync(self, part, source, extra, meter=None, base=0, ticks=None):
+        time.sleep(0.5)                                      # sending meanwhile
+        self.report(meter.snapshot())
+    monkeypatch.setattr(Sender, "_rsync", rsync)
+    sender.onepass("system", "/nowhere", skips.Skips([]), 0, estimate=lambda: 19_000_000_000)
+    assert reports[0]["total"] == 0                          # at first: "so far"
+    assert any(r["total"] == 19_000_000_000 for r in reports[1:])

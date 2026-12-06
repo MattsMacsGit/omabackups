@@ -51,6 +51,10 @@ def check_part(job: Job, part, skip, source, stack: ExitStack, kept: dict | None
         unskipped(job, part, skip, new)
         job.known = False                     # rsync finds out as it goes
         plan = onepass.OnePass(why=why)
+        since = job.since.get(part.name, "")
+        if why == onepass.UNFINISHED:         # the bar's total, from the laptop, meanwhile
+            plan.estimate = lambda: check.size_of(change_plan(snaps.dump(since, new), new.name, str(new),
+                                                              skip), str(new))
     else:
         plan = full_plan(job, part, skip, snaps, new)
     if isinstance(plan, onepass.OnePass):
@@ -94,7 +98,7 @@ def one_pass_why(job: Job, name: str, snaps) -> str:
         return ""
     if job.record.get("skips", {}).get(name) != job.fingerprints[name]:
         return "the skip list changed"
-    return "the last backup didn't finish" if job.record.get("finished") is False else ""
+    return onepass.UNFINISHED if job.record.get("finished") is False else ""
 
 
 def unskipped(job: Job, part, skip, new) -> None:
