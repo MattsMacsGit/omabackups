@@ -147,9 +147,6 @@ def _renamed(path: str, ops: list) -> str | None:
     return path
 
 
-where_now = _renamed        # backup/deletes.py: a cut-off backup's strays (D71)
-
-
 def carry(left: list[tuple[str, int]], plan, snapshot: str) -> list[tuple[str, int]]:
     """The new list after a cut-off: what's still unticked (followed through
     renames, dropped if deleted) plus what changed since (plan: the btrfs

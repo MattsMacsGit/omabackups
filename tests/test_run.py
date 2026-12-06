@@ -98,8 +98,8 @@ def test_a_cut_off_backup_is_finished_by_the_next(world, monkeypatch):
     monkeypatch.setattr(run.Sender, "everyday", real)
     monkeypatch.setattr(run, "point_name", lambda line, latest: f"{line}-2099-01-01-0000")
     again = run.backup(source=src)
-    # D71: an everyday backup cut off carries on from the laptop's own difference, no whole check
-    assert again["how"]["home"].startswith("changes")
+    # D71: a backup that didn't finish: one regular rsync pass, no whole check first
+    assert again["how"]["home"] == "one rsync pass (the last backup didn't finish)"
     same(latest(box), src)
     assert run.load_record()["finished"] is True
 
@@ -111,7 +111,7 @@ def test_a_changed_skip_list_means_a_full_check(world, monkeypatch):
     (paths.system_config_dir() / "skips.json").write_text(json.dumps({"home": ["notes.txt"]}))
     monkeypatch.setattr(run, "point_name", lambda line, latest: f"{line}-2099-01-01-0000")
     again = run.backup(source=src)
-    assert again["how"]["home"] == "full, checked once"
+    assert again["how"]["home"] == "one rsync pass (the skip list changed)"     # D71
     assert not (latest(box) / "home/u/notes.txt").exists()
 
 

@@ -43,7 +43,6 @@ class Job:
     anyway: bool = False          # the answer "Back up now" to the away question (D68)
     part_needed: dict = field(default_factory=dict)     # each part's share of `needed`
     part_left_out: dict = field(default_factory=dict)   # each part's nested subvolumes left out
-    alongside: dict = field(default_factory=dict)      # deletes that run while the files go (D71)
 
     @property
     def bid(self) -> str:

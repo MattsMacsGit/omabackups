@@ -6,7 +6,7 @@ after the away question carries on from that check instead (D68)."""
 import time
 from contextlib import ExitStack
 
-from omabackups.backup import check, deletes, full, reuse, skips, todo, waiting
+from omabackups.backup import check, full, onepass, reuse, skips, todo, waiting
 from omabackups.backup.changes import plan as change_plan
 from omabackups.backup.job import Job
 from omabackups.backup.source import Snapshots, parts
@@ -47,13 +47,14 @@ def check_part(job: Job, part, skip, source, stack: ExitStack, kept: dict | None
     new = fresh_snapshot(job, part, skip, snaps)
     if everyday(job, part.name, snaps):
         plan = everyday_plan(job, part, skip, snaps, new)
-    elif carries_on(job, part.name, snaps):
-        job.logger.info("%s: the last backup didn't finish: carrying on from what changed since "
-                        "the last one that did", part.name)
-        plan = everyday_plan(job, part, skip, snaps, new)
-        plan.ops += deletes.strays(part.name, str(new), plan.ops)     # what it sent, now gone
+    elif why := one_pass_why(job, part.name, snaps):
+        unskipped(job, part, skip, new)
+        job.known = False                     # rsync finds out as it goes
+        plan = onepass.OnePass(why=why)
     else:
         plan = full_plan(job, part, skip, snaps, new)
+    if isinstance(plan, onepass.OnePass):
+        job.logger.info("%s: one rsync pass: %s", part.name, plan.why)
     job.work.append((part, skip, new, plan))
 
 
@@ -79,26 +80,41 @@ def everyday(job: Job, name: str, snaps) -> bool:
                 and job.record.get("skips", {}).get(name) == job.fingerprints[name])
 
 
-def carries_on(job: Job, name: str, snaps) -> bool:
-    """D71: the last backup didn't finish (cut off, stopped, out of reach).
-    The laptop still has the snapshot of the last one that did, so it works
-    out what changed since then by itself, as every day, and sends that:
-    what already got there is skipped on the way. Never a whole check over
-    the network for it. A first backup's own to-do list carries on (D49)."""
+def one_pass_why(job: Job, name: str, snaps) -> str:
+    """D71: why this part goes as one regular rsync pass ("" if it doesn't):
+    the last backup didn't finish, or the skip list changed. A first backup
+    (no "since" snapshot) and a full backup's own to-do list keep the checked
+    list (D49); damaged files are sent again by the full check."""
     since = job.since.get(name, "")
-    if (job.resend or not since or not snaps.exists(since)
-            or job.record.get("skips", {}).get(name) != job.fingerprints[name]):
-        return False
+    if job.resend or job.gate_version < full.NEEDS_GATE or not since or not snaps.exists(since):
+        return ""
     loaded = todo.load(name)
-    return not (loaded and todo.fits(loaded[0], job.bid, job.line, job.fingerprints[name])
-                and snaps.exists(loaded[0].get("snapshot", "")))
+    if loaded and todo.fits(loaded[0], job.bid, job.line, job.fingerprints[name]) \
+            and snaps.exists(loaded[0].get("snapshot", "")):
+        return ""
+    if job.record.get("skips", {}).get(name) != job.fingerprints[name]:
+        return "the skip list changed"
+    return "the last backup didn't finish" if job.record.get("finished") is False else ""
+
+
+def unskipped(job: Job, part, skip, new) -> None:
+    """Folders just un-skipped come from an older restore point on the server
+    when it has them, not over the network again."""
+    old_patterns = job.record.get("skip_patterns", {}).get(part.name)
+    if job.reusing and not job.dry_run and old_patterns is not None and old_patterns != skip.patterns:
+        folders, files = reuse.unskipped(str(new), old_patterns, skip)
+        reuse.ask(job.gate, job.bid, job.line, part.name, folders, files)
 
 
 def everyday_plan(job: Job, part, skip, snaps, new):
     plan = change_plan(snaps.dump(job.since.get(part.name, ""), new), new.name, str(new), skip)
-    job.needed += check.size_of(plan, str(new))
-    # Never send the same data twice (D25), where it can help (D71): the home folder, after a
-    # restore, Migrate or an un-skipped folder. An update's system files never match an old point.
+    size = check.size_of(plan, str(new))
+    job.needed += size
+    if onepass.big(plan):                 # D71: a big change: one regular rsync pass
+        return onepass.OnePass(size, f"a big change ({len(plan.files) + len(plan.ranges)} files, "
+                                     f"{len(plan.ops)} deletes/moves)")
+    # Never send the same data twice (D25), where it can help (D71): the home folder,
+    # after a restore, Migrate or an un-skipped folder. Updated system files never match.
     if job.reusing and not job.dry_run and part.name == "home":
         job.needed -= reuse.ask(job.gate, job.bid, job.line, part.name, [],
                                 reuse.fresh_files(plan, str(new), _renamed_home(job.server, part.name)))["bytes"]
@@ -108,10 +124,7 @@ def everyday_plan(job: Job, part, skip, snaps, new):
 def full_plan(job: Job, part, skip, snaps, new):
     """A full check: once, as a to-do list (D49 C), when the server can;
     None means rsync checks every file as it goes and the size isn't known."""
-    old_patterns = job.record.get("skip_patterns", {}).get(part.name)
-    if job.reusing and not job.dry_run and old_patterns is not None and old_patterns != skip.patterns:
-        folders, files = reuse.unskipped(str(new), old_patterns, skip)
-        reuse.ask(job.gate, job.bid, job.line, part.name, folders, files)
+    unskipped(job, part, skip, new)
     if job.resend or job.gate_version < full.NEEDS_GATE:
         job.known = False
         return None

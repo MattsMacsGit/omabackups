@@ -32,11 +32,11 @@ from omabackups.backup import (
     changes,
     check,
     damaged,
-    deletes,
     dryrun,
     full,
     handed,
     health,
+    onepass,
     reuse,  # noqa: F401  (run.reuse: tests watch its asks; the check step uses it)
     schedule,
     skips,
@@ -242,24 +242,11 @@ def clear(job: Job) -> None:
     room is checked and before anything is copied (a full space failed on
     7 MB of system files while home's skipped folders waited)."""
     for part, _skip, _new, plan in job.work:
-        if isinstance(plan, changes.Plan):          # D71: noted before anything changes there
-            deletes.note_inflight(part.name, plan)
-    for part, _skip, _new, plan in job.work:
-        if isinstance(plan, full.FullList) and plan.ops:
+        # An everyday plan's deletes too, before the send and its stuck check (D71).
+        if isinstance(plan, (full.FullList, changes.Plan)) and plan.ops:
             not_finished(job)
             job.progress("clear", part.name)
             job.sender.remove(part.name, plan.ops)
-            plan.ops = []
-        elif isinstance(plan, changes.Plan) and plan.ops:
-            # D71: a deleted folder goes whole; moves and deletes that touch what's sent go
-            # first; the rest run on the server while the files go (6 Dec 2026: 272,129
-            # deletes one by one held the copying up for minutes).
-            plan.ops = deletes.compress(plan.ops)
-            first, job.alongside[part.name] = deletes.split(plan)
-            if first:
-                not_finished(job)
-                job.progress("clear", part.name)
-                job.sender.remove(part.name, first)
             plan.ops = []
 
 
@@ -272,19 +259,14 @@ def room(job: Job) -> None:
 
 def send(job: Job) -> None:
     not_finished(job)
-    alongside = deletes.Alongside(job.sender, job.alongside)     # D71: while the files go
     for number, (part, skip, new, plan) in enumerate(job.work, 1):
         job.progress("send", part.name, part_no=number, parts=len(job.work))
         job.sender.report = lambda fields, name=part.name, n=number: job.progress(
             "send", name, part_no=n, parts=len(job.work), **fields)
         started = time.monotonic()
         job.how[part.name] = send_part(job, part, skip, new, plan)
-        job.logger.info("time: sending %s took %.0f s", part.name, time.monotonic() - started)
-    started = time.monotonic()
-    alongside.wait()                                               # the point waits for them
-    if job.alongside:
-        job.logger.info("time: the deletes alongside: %d, waited %.0f s after the copying",
-                        sum(len(v) for v in job.alongside.values()), time.monotonic() - started)
+        job.logger.info("time: sending %s took %.0f s (%s)", part.name, time.monotonic() - started,
+                        job.how[part.name])
 
 
 def send_part(job: Job, part, skip, new, plan) -> str:
@@ -296,6 +278,9 @@ def send_part(job: Job, part, skip, new, plan) -> str:
     if isinstance(plan, full.FullList):
         sender.copy(part.name, str(new), plan.items, plan.already)
         return "full, carried on" if plan.resumed else "full, checked once"
+    if isinstance(plan, onepass.OnePass):          # D71: anything but a small change
+        sender.onepass(part.name, str(new), skip, plan.total)
+        return f"one rsync pass ({plan.why})"
     if plan is not None:
         sender.everyday(part.name, str(new), plan, check.size_of(plan, str(new)))
         return f"changes ({len(plan.files)} files, {len(plan.ops)} moves/deletes)"

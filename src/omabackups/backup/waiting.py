@@ -15,6 +15,7 @@ from dataclasses import asdict
 from omabackups.backup import todo
 from omabackups.backup.changes import Plan
 from omabackups.backup.full import FullList
+from omabackups.backup.onepass import OnePass
 from omabackups.core import paths
 from omabackups.core.state import write_atomic
 
@@ -37,6 +38,8 @@ def save(job) -> None:
             entry.update(kind="everyday", snapshot=new.name, plan=asdict(plan))
         elif isinstance(plan, FullList):
             entry.update(kind="full", snapshot=new.name, ops=plan.ops, already=plan.already)
+        elif isinstance(plan, OnePass):
+            entry.update(kind="onepass", snapshot=new.name, onepass=asdict(plan))
         else:
             entry.update(kind="unknown", snapshot=new.name)
         kept[part.name] = entry
@@ -81,6 +84,9 @@ def use(job, part, skip, snaps, kept: dict) -> bool:
             plan = FullList(loaded[1], entry["ops"], entry["already"])
         elif entry["kind"] == "everyday":
             plan = Plan(**entry["plan"])
+        elif entry["kind"] == "onepass":
+            plan = OnePass(**entry["onepass"])
+            job.known = job.known and bool(plan.total)
         else:
             plan = None
             job.known = False

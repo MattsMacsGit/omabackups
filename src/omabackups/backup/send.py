@@ -170,6 +170,23 @@ class Sender:
         meter.update(sent=meter.total)
         self.report({**meter.snapshot(), "percent": 100})
 
+    def onepass(self, part: str, source: str, skips: Skips, total: int = 0) -> None:
+        """Anything but a small change (D71): the part in one regular rsync
+        pass from its snapshot, deletes included, with the bar. Every item it
+        sends or deletes goes in its log, so the stuck stop sees deleting and
+        checking as movement too."""
+        meter = Meter(total)
+        self.report(meter.snapshot())
+        todo.folder(part).mkdir(parents=True, exist_ok=True)
+        log_file = todo.folder(part) / "pass.log"
+        log_file.unlink(missing_ok=True)
+        self._rsync(part, source, ["--delete", "--delete-excluded", f"--log-file={log_file}",
+                                   "--log-file-format=%i %n", *skips.rsync_rules()],
+                    meter, ticks=log_file)
+        log_file.unlink(missing_ok=True)
+        meter.update(sent=meter.total)
+        self.report({**meter.snapshot(), "percent": 100})
+
     def resend(self, part: str, source: str, paths: list[str]) -> None:
         """Damaged files again, by name, whole (-I: even though size and date
         still match; -W: no deltas against the damaged copy). Audit 4.2."""
