@@ -132,12 +132,25 @@ def command(gate, bid: str, point: str, user: str, home: Path, from_user: str = 
 
 
 TOTAL = re.compile(rb"Total transferred file size: ([\d,]+)")
+CHECK_LIMIT = 300      # D72: seconds for the check (a whole laptop takes about 2 min)
+END_WAIT = 20          # D72: seconds a stopped check gets before it's forced
+
+
+def _end(proc: subprocess.Popen) -> None:
+    """Stop a check for sure (D72): asked first, forced if it doesn't go."""
+    proc.terminate()
+    try:
+        proc.wait(timeout=END_WAIT)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
 
 
 def to_bring(gate, bid: str, point: str, user: str, home: Path, from_user: str,
              only: list[str] | None, leave_out: list[str] | None, stopping=lambda: False) -> int | None:
     """D63: the bytes still to come back (a dry run: what isn't here yet), as
-    the backup's check finds what it will send; None if it can't say."""
+    the backup's check finds what it will send; None if it can't say, or
+    can't say in time (D72)."""
     check = [a for a in command(gate, bid, point, user, home, from_user, only, leave_out)
              if not a.startswith("--info=")]
     check[1:1] = ["-n", "--stats"]
@@ -146,10 +159,13 @@ def to_bring(gate, bid: str, point: str, user: str, home: Path, from_user: str,
     if only is not None:
         proc.stdin.write(b"\0".join(p.encode() for p in only) + b"\0")
         proc.stdin.close()
+    deadline = time.monotonic() + CHECK_LIMIT
     while proc.poll() is None:         # quiet until it ends (-n, no -v): Stop is still heard
-        if stopping():
-            proc.terminate()
-            proc.wait()
+        if stopping() or time.monotonic() >= deadline:
+            if not stopping():         # D72: the restore goes on with the point's sizes
+                log.get("restore").warning("the check took over %s s: going by the restore point's sizes",
+                                           CHECK_LIMIT)
+            _end(proc)
             return None
         time.sleep(0.5)
     found = TOTAL.search(proc.stdout.read())

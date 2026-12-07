@@ -40,6 +40,11 @@ The panel shows how far it's got, with **Stop (carry on later)**: stopped
 part-way, it carries on where it left off next time, without sending again
 what's already back.
 
+Before it starts, it checks what's still to come back, so the bar's total
+is right. If that check takes more than 5 minutes (a slow or stuck
+connection), it starts anyway and works the total out from the restore
+point's size.
+
 From a terminal:
 
 ```
