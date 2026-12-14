@@ -13,9 +13,11 @@ import json
 import os
 import pwd
 import re
+import select
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -146,6 +148,43 @@ def _end(proc: subprocess.Popen) -> None:
         proc.wait()
 
 
+def _feed(proc: subprocess.Popen, only: list[str] | None) -> None:
+    """Hand rsync the picked folders in the background (D72.3): a connection
+    that's stuck never reads them, and nothing may wait on that before the
+    time limit and Stop can act. Stopped, the pipe just closes."""
+    if only is None:
+        return
+
+    def write():
+        try:
+            proc.stdin.write(b"\0".join(p.encode() for p in only) + b"\0")
+            proc.stdin.close()
+        except (OSError, ValueError):            # rsync ended or was stopped
+            pass
+    threading.Thread(target=write, daemon=True).start()
+
+
+def _dry_run(args: list[str], env: dict, only: list[str] | None, stopping) -> tuple[bytes, int] | None:
+    """A check (rsync -n): its output and exit code, or None when it was
+    stopped or ran out of its CHECK_LIMIT (D72)."""
+    proc = subprocess.Popen(args, stdin=subprocess.PIPE if only is not None else subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+    _feed(proc, only)
+    out = []
+    reader = threading.Thread(target=lambda: out.append(proc.stdout.read()), daemon=True)
+    reader.start()                     # read as it comes: a long answer never fills the pipe
+    deadline = time.monotonic() + CHECK_LIMIT
+    while proc.poll() is None:
+        if stopping() or time.monotonic() >= deadline:
+            if not stopping():
+                log.get("restore").warning("a check took over %s s: it was ended", CHECK_LIMIT)
+            _end(proc)
+            return None
+        time.sleep(0.5)
+    reader.join(END_WAIT)
+    return (out[0] if out else b""), proc.returncode
+
+
 def to_bring(gate, bid: str, point: str, user: str, home: Path, from_user: str,
              only: list[str] | None, leave_out: list[str] | None, stopping=lambda: False) -> int | None:
     """D63: the bytes still to come back (a dry run: what isn't here yet), as
@@ -154,34 +193,27 @@ def to_bring(gate, bid: str, point: str, user: str, home: Path, from_user: str,
     check = [a for a in command(gate, bid, point, user, home, from_user, only, leave_out)
              if not a.startswith("--info=")]
     check[1:1] = ["-n", "--stats"]
-    proc = subprocess.Popen(check, stdin=subprocess.PIPE if only is not None else subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=gate.rsync_env())
-    if only is not None:
-        proc.stdin.write(b"\0".join(p.encode() for p in only) + b"\0")
-        proc.stdin.close()
-    deadline = time.monotonic() + CHECK_LIMIT
-    while proc.poll() is None:         # quiet until it ends (-n, no -v): Stop is still heard
-        if stopping() or time.monotonic() >= deadline:
-            if not stopping():         # D72: the restore goes on with the point's sizes
-                log.get("restore").warning("the check took over %s s: going by the restore point's sizes",
-                                           CHECK_LIMIT)
-            _end(proc)
-            return None
-        time.sleep(0.5)
-    found = TOTAL.search(proc.stdout.read())
-    return int(found.group(1).replace(b",", b"")) if found and proc.returncode in (0, 24) else None
+    result = _dry_run(check, gate.rsync_env(), only, stopping)
+    if result is None:                 # D72: the restore goes on with the point's sizes
+        return None
+    output, code = result
+    found = TOTAL.search(output)
+    return int(found.group(1).replace(b",", b"")) if found and code in (0, 24) else None
 
 
 def still_missing(gate, bid: str, point: str, user: str, home: Path, from_user: str,
-                  only: list[str] | None, leave_out: list[str] | None = None) -> int:
+                  only: list[str] | None, leave_out: list[str] | None = None,
+                  stopping=lambda: False) -> int | None:
     """Check the result, not the exit code: rsync once more, as a dry run, and
-    count the files it would still bring back (0 when everything's here)."""
+    count the files it would still bring back (0 when everything's here);
+    None when it can't say: stopped, or out of time (D72.3)."""
     check = [a for a in command(gate, bid, point, user, home, from_user, only, leave_out)
              if not a.startswith("--info=")]
     check[1:1] = ["-n", "--out-format=%i %n"]
-    done = subprocess.run(check, input=(b"\0".join(p.encode() for p in only) + b"\0") if only is not None else None,
-                          capture_output=True, env=gate.rsync_env())
-    return sum(1 for row in done.stdout.decode("utf-8", "replace").splitlines() if row.startswith(">f"))
+    result = _dry_run(check, gate.rsync_env(), only, stopping)
+    if result is None:
+        return None
+    return sum(1 for row in result[0].decode("utf-8", "replace").splitlines() if row.startswith(">f"))
 
 
 def bring_later_system(gate, bid: str, point: str, leave_out_system: list[str]) -> None:
@@ -237,25 +269,37 @@ def restore(point: str, user: str, home: Path | None = None, stopping=lambda: Fa
         proc = subprocess.Popen(command(gate, bid, point, user, home, from_user, only, leave_out),
                                 stdin=subprocess.PIPE if only is not None else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=gate.rsync_env())
-        if only is not None:
-            proc.stdin.write(b"\0".join(p.encode() for p in only) + b"\0")
-            proc.stdin.close()
-        while chunk := proc.stdout.read1(4096):
+        _feed(proc, only)                  # D72.3: Stop is heard even while nothing comes through
+        while not stopping():
+            if not select.select([proc.stdout], [], [], 0.5)[0]:
+                continue
+            if not (chunk := os.read(proc.stdout.fileno(), 65536)):   # unbuffered: select sees it all
+                break
             watch.feed(chunk)
-            if stopping():
-                proc.terminate()
+        if stopping():
+            _end(proc)
+            state.update(running=False, stopped=True)
+            _say(state)
+            logger.info("restore my files from %s: stopped", point)
+            return state
         error = proc.stderr.read().decode("utf-8", "replace")
         code = proc.wait()
-        if stopping():
-            state.update(running=False, stopped=True)
-        elif code not in (0, 24):          # 24: some files vanished (fine)
+        if code not in (0, 24):            # 24: some files vanished (fine)
             failure = OmaError("Your files couldn't all be brought back.",
                                "Run Restore my files again: it carries on where it stopped.",
                                error.strip()[-2000:] or f"rsync exit {code}", code="restore-failed")
             state.update(running=False, error=failure.as_dict())
         else:
-            missing = still_missing(gate, bid, point, user, home, from_user, only, leave_out)
-            if missing:
+            missing = still_missing(gate, bid, point, user, home, from_user, only, leave_out, stopping)
+            if stopping():
+                state.update(running=False, stopped=True)
+            elif missing is None:
+                failure = OmaError("Your files came back, but the check that everything's here didn't finish.",
+                                   "Run Restore my files again: it checks again and brings back anything "
+                                   "still missing.",
+                                   f"the check after the copy took over {CHECK_LIMIT} s", code="restore-unchecked")
+                state.update(running=False, error=failure.as_dict())
+            elif missing:
                 failure = OmaError(f"{missing} of your files didn't come back.",
                                    "Run Restore my files again: it brings back what's still missing.",
                                    f"a check after the copy found {missing} files still to bring back",

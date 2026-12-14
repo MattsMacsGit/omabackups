@@ -66,7 +66,13 @@ def test_out_of_time_the_restore_goes_on_with_the_points_sizes(world, monkeypatc
     (home / "Big/gone.bin").write_bytes(os.urandom(300_000))
     point = run.backup(source=src)["point"]
     (home / "Big/gone.bin").unlink()
-    monkeypatch.setattr(files, "CHECK_LIMIT", 0)  # the check runs out of time at once
+    monkeypatch.setattr(files, "CHECK_LIMIT", 0)  # the first check runs out of time at once
+    last_check = files.still_missing
+
+    def with_time(*args, **kwargs):               # the last check has its time back (D72.3)
+        monkeypatch.setattr(files, "CHECK_LIMIT", 300)
+        return last_check(*args, **kwargs)
+    monkeypatch.setattr(files, "still_missing", with_time)
     said = []
     monkeypatch.setattr(files, "_say", lambda state: said.append(dict(state)))
     state = files.restore(point, "u", home=home)
@@ -74,3 +80,61 @@ def test_out_of_time_the_restore_goes_on_with_the_points_sizes(world, monkeypatc
     assert (home / "Big/gone.bin").stat().st_size == 300_000
     counted = [s for s in said if s.get("step") == "bring"]
     assert counted and counted[-1]["total"]       # a total all the same, from the point's sizes
+
+
+# D72.3 (store review on #18265): the list of picked folders goes to rsync
+# while the limit and Stop are already running. A stuck connection never
+# reads it, so a list bigger than a pipe holds (64 KB) used to block first.
+LONG = [f"Projects/a-folder-with-a-long-name-{n:06d}" for n in range(20_000)]   # ~1 MB
+
+
+def ends_within(seconds, job):
+    """Run `job` in a thread; its result, or fail if it's still going."""
+    import threading
+    out = []
+    worker = threading.Thread(target=lambda: out.append(job()), daemon=True)
+    worker.start()
+    worker.join(seconds)
+    assert not worker.is_alive(), f"still waiting after {seconds} s"
+    return out[0]
+
+
+def test_a_long_list_doesnt_hold_the_check_past_its_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(files, "CHECK_LIMIT", 1)
+    total = ends_within(15, lambda: files.to_bring(StuckGate(tmp_path), "b1", "p1", "u", tmp_path / "h", "",
+                                                   LONG, None))
+    assert total is None
+
+
+def test_stop_is_heard_while_the_check_hands_over_a_long_list(tmp_path):
+    total = ends_within(15, lambda: files.to_bring(StuckGate(tmp_path), "b1", "p1", "u", tmp_path / "h", "",
+                                                   LONG, None, stopping=lambda: True))
+    assert total is None
+
+
+def test_the_last_check_has_a_time_limit_too(tmp_path, monkeypatch):
+    monkeypatch.setattr(files, "CHECK_LIMIT", 1)
+    missing = ends_within(15, lambda: files.still_missing(StuckGate(tmp_path), "b1", "p1", "u", tmp_path / "h", "",
+                                                          LONG, None))
+    assert missing is None                        # can't say: never called done
+
+
+def test_stop_is_heard_while_the_copy_is_stuck(world, tmp_path, monkeypatch):
+    srv, kid, bid, src, box = world
+    point = run.backup(source=src)["point"]
+    stuck = StuckGate(tmp_path)
+    monkeypatch.setenv("OMABACKUPS_TEST_RSH", stuck.rsh())   # the connection goes quiet
+    monkeypatch.setattr(files, "CHECK_LIMIT", 1)
+    asked = time.monotonic() + 4                             # Stop pressed while the copy waits
+    state = ends_within(30, lambda: files.restore(point, "u", home=tmp_path / "h", only=LONG,
+                                                  stopping=lambda: time.monotonic() > asked))
+    assert state.get("stopped") and not state.get("done")
+
+
+def test_a_last_check_that_cant_finish_is_never_called_done(world, tmp_path, monkeypatch):
+    srv, kid, bid, src, box = world
+    point = run.backup(source=src)["point"]
+    monkeypatch.setattr(files, "still_missing", lambda *a, **k: None)
+    state = files.restore(point, "u", home=tmp_path / "h")
+    assert not state.get("done") and state["error"]["code"] == "restore-unchecked"
+    assert "again" in state["error"]["todo"]

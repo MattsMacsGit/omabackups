@@ -43,7 +43,9 @@ what's already back.
 Before it starts, it checks what's still to come back, so the bar's total
 is right. If that check takes more than 5 minutes (a slow or stuck
 connection), it starts anyway and works the total out from the restore
-point's size.
+point's size. When it's done, it checks that everything is back; if that
+check can't finish, it says so, and running Restore my files again checks
+again and brings back anything still missing.
 
 From a terminal:
 
