@@ -166,12 +166,19 @@ def _feed(proc: subprocess.Popen, only: list[str] | None) -> None:
 
 def _dry_run(args: list[str], env: dict, only: list[str] | None, stopping) -> tuple[bytes, int] | None:
     """A check (rsync -n): its output and exit code, or None when it was
-    stopped or ran out of its CHECK_LIMIT (D72)."""
+    stopped, ran out of its CHECK_LIMIT (D72), or its answer wasn't read
+    in full (D72.4: never taken as an empty answer)."""
     proc = subprocess.Popen(args, stdin=subprocess.PIPE if only is not None else subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
     _feed(proc, only)
     out = []
-    reader = threading.Thread(target=lambda: out.append(proc.stdout.read()), daemon=True)
+
+    def read():
+        try:
+            out.append(proc.stdout.read())
+        except (OSError, ValueError):
+            pass                       # nothing appended: the answer wasn't read
+    reader = threading.Thread(target=read, daemon=True)
     reader.start()                     # read as it comes: a long answer never fills the pipe
     deadline = time.monotonic() + CHECK_LIMIT
     while proc.poll() is None:
@@ -182,7 +189,10 @@ def _dry_run(args: list[str], env: dict, only: list[str] | None, stopping) -> tu
             return None
         time.sleep(0.5)
     reader.join(END_WAIT)
-    return (out[0] if out else b""), proc.returncode
+    if reader.is_alive() or not out:   # D72.4: an answer not read in full is no answer
+        log.get("restore").warning("a check's answer couldn't be read in full (exit %s)", proc.returncode)
+        return None
+    return out[0], proc.returncode
 
 
 def to_bring(gate, bid: str, point: str, user: str, home: Path, from_user: str,
@@ -204,16 +214,21 @@ def to_bring(gate, bid: str, point: str, user: str, home: Path, from_user: str,
 def still_missing(gate, bid: str, point: str, user: str, home: Path, from_user: str,
                   only: list[str] | None, leave_out: list[str] | None = None,
                   stopping=lambda: False) -> int | None:
-    """Check the result, not the exit code: rsync once more, as a dry run, and
+    """Check the result, not the copy's exit code: rsync once more, as a dry run, and
     count the files it would still bring back (0 when everything's here);
-    None when it can't say: stopped, or out of time (D72.3)."""
+    None when it can't say: stopped, out of time (D72.3), its answer not read
+    in full, or rsync ended with an error (D72.4)."""
     check = [a for a in command(gate, bid, point, user, home, from_user, only, leave_out)
              if not a.startswith("--info=")]
     check[1:1] = ["-n", "--out-format=%i %n"]
     result = _dry_run(check, gate.rsync_env(), only, stopping)
     if result is None:
         return None
-    return sum(1 for row in result[0].decode("utf-8", "replace").splitlines() if row.startswith(">f"))
+    output, code = result
+    if code not in (0, 24):            # D72.4: a failed check isn't "nothing missing"
+        log.get("restore").warning("the check after the copy ended with rsync exit %s", code)
+        return None
+    return sum(1 for row in output.decode("utf-8", "replace").splitlines() if row.startswith(">f"))
 
 
 def bring_later_system(gate, bid: str, point: str, leave_out_system: list[str]) -> None:
@@ -297,7 +312,8 @@ def restore(point: str, user: str, home: Path | None = None, stopping=lambda: Fa
                 failure = OmaError("Your files came back, but the check that everything's here didn't finish.",
                                    "Run Restore my files again: it checks again and brings back anything "
                                    "still missing.",
-                                   f"the check after the copy took over {CHECK_LIMIT} s", code="restore-unchecked")
+                                   "the check after the copy didn't finish cleanly (out of time, its answer not read, "
+                                   "or rsync ended with an error: see the log)", code="restore-unchecked")
                 state.update(running=False, error=failure.as_dict())
             elif missing:
                 failure = OmaError(f"{missing} of your files didn't come back.",

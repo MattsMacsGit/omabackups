@@ -138,3 +138,37 @@ def test_a_last_check_that_cant_finish_is_never_called_done(world, tmp_path, mon
     state = files.restore(point, "u", home=tmp_path / "h")
     assert not state.get("done") and state["error"]["code"] == "restore-unchecked"
     assert "again" in state["error"]["todo"]
+
+
+# D72.4 (store review on #18265): the last check counts only when it finished
+# cleanly. An answer that wasn't read, or a failed rsync, is "couldn't check",
+# never "nothing missing" (empty output used to read as 0 files missing).
+def test_an_answer_that_never_finishes_is_not_nothing_missing(monkeypatch):
+    monkeypatch.setattr(files, "END_WAIT", 1)
+    # rsync is done, but something it started still holds its output open
+    result = ends_within(15, lambda: files._dry_run(["sh", "-c", "sleep 30 & exit 0"], dict(os.environ),
+                                                    None, lambda: False))
+    assert result is None
+
+
+def test_an_answer_that_cant_be_read_is_not_nothing_missing(monkeypatch):
+    real = subprocess.Popen
+
+    class BrokenRead(real):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.stdout.close()                       # reading it now fails
+
+    monkeypatch.setattr(files.subprocess, "Popen", BrokenRead)
+    assert files._dry_run(["true"], dict(os.environ), None, lambda: False) is None
+
+
+def test_a_last_check_that_failed_is_not_nothing_missing(tmp_path):
+    class FailingGate(StuckGate):                    # the connection drops: rsync ends with an error
+        def __init__(self, tmp_path):
+            super().__init__(tmp_path)
+            self.script.write_text("#!/bin/sh\nexit 255\n")
+
+    missing = ends_within(15, lambda: files.still_missing(FailingGate(tmp_path), "b1", "p1", "u", tmp_path / "h",
+                                                          "", None, None))
+    assert missing is None
