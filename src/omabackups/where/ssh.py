@@ -39,6 +39,12 @@ def target(address: str) -> str:
     return f"{ACCOUNT}@{address}"
 
 
+def rsync_target(address: str) -> str:
+    """rsync's user@host (D73): an IPv6 address in [brackets], or rsync cuts
+    it at its first colon. SSH itself takes the bare address."""
+    return target(f"[{address}]" if ":" in address else address)
+
+
 def as_gatekeeper(address: str) -> list[str]:
     """The full SSH command to the gatekeeper (add the request after it)."""
     return [*gatekeeper_ssh(), target(address)]

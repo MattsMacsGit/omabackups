@@ -58,6 +58,9 @@ def test_a_stopped_copy_says_why_plainly(sandbox):
     assert stopped_because(11) == ("Your backup stopped responding partway through.",
                                    "Check its power and cable, then press Resume backup.")
     assert stopped_because(255)[0] == "Lost the connection to your backup server partway through."
+    never = b"rsync: connection unexpectedly closed (0 bytes received so far) [sender]"
+    assert stopped_because(255, never) == ("Couldn't connect to your backup server.",
+                                           "Check it's switched on and connected, then press Resume backup.")
     assert stopped_because(20) == ("The copy was interrupted.", "Press Resume backup to carry on.")
     assert stopped_because(1) == ("Copying stopped with an error.", "Press Resume backup to try again.")
 

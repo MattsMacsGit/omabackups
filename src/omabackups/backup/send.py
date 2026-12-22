@@ -95,7 +95,7 @@ class Sender:
                            err.decode("utf-8", "replace").strip()[-2000:], code="backup-full")
         # 24: some files vanished while being sent (normal for a live /boot).
         if code not in (0, 24):
-            what, todo = stopped_because(code)
+            what, todo = stopped_because(code, err)
             raise OmaError(what, todo, f"{part}: rsync exit {code}: "
                            + (err.decode("utf-8", "replace").strip()[-2000:] or "no message"), code="send-failed")
         return out
@@ -250,9 +250,10 @@ class Sender:
         self.gate.call_streaming("ranges", self.backup, self.line, part, feed=feed)
 
 
-def stopped_because(code: int) -> tuple[str, str]:
+def stopped_because(code: int, err: bytes = b"") -> tuple[str, str]:
     """A copy that stopped, in plain words (1.x rsync_failure_text; wording
-    agreed 14 Nov)."""
+    agreed 14 Nov). One that never got a byte from the server didn't lose a
+    connection: it never had one (D73)."""
     if code == 11:
         return ("Your backup stopped responding partway through.",
                 "Check its power and cable, then press Resume backup.")
@@ -265,6 +266,9 @@ def stopped_because(code: int) -> tuple[str, str]:
         if disk:
             return ("Your backup disk stopped responding partway through.",
                     "Check it's still plugged in, then press Resume backup.")
+        if b"(0 bytes received so far)" in err:
+            return ("Couldn't connect to your backup server.",
+                    "Check it's switched on and connected, then press Resume backup.")
         return ("Lost the connection to your backup server partway through.",
                 "Check it's switched on and connected, then press Resume backup.")
     if code == 20:

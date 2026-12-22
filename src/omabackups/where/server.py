@@ -45,7 +45,7 @@ class Gate:
         return None
 
     def rsync_target(self) -> str:
-        return ssh.target(self.address)
+        return ssh.rsync_target(self.address)
 
     def call(self, verb: str, *args: str, data: bytes = b"") -> dict:
         command = " ".join([verb, *args])
